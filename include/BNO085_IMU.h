@@ -38,12 +38,33 @@ public:
         { // Default address 0x4A; change to 0x4B if jumpered
             return false;
         }
-        // Enable required reports (100Hz default rate)
+        // Enable required reports
         sensorInstance.enableReport(SH2_LINEAR_ACCELERATION);
         sensorInstance.enableReport(SH2_GYROSCOPE_CALIBRATED);
-        sensorInstance.enableReport(SH2_GAME_ROTATION_VECTOR); // For orientation quaternion (no mag, smooth)
+        
+        // SH2_ARVR_STABILIZED_RV (vs SH2_GAME_ROTATION_VECTOR):
+        // =========================================================
+        // ARVR provides superior performance for robotics/odometry applications:
+        //  - 9-DOF fusion (Gyro + Accel + Magnetometer) vs Gyro+Accel only
+        //  - Real-time stabilized update rate (~200Hz vs ~33-50Hz for GAME mode)
+        //  - Magnetometer provides absolute heading reference for drift correction
+        //  - Built-in Fast Magnetic Calibration (FMC) - auto-calibrates at boot & during operation
+        //
+        // Magnetometer Calibration Notes:
+        //  - BNO085 performs automatic calibration during startup (500ms delay below)
+        //  - Continuous online calibration during normal operation
+        //  - Status byte available in sensorValue.status indicates calibration quality (0-3, where 3=fully calibrated)
+        //  - For stable mounting (under lidar): calibration converges quickly, then remains stable
+        //  - Magnetic field distortions (metal nearby) are handled by FMC algorithm
+        //
+        // Application Suitability (Educational Robot Odometry):
+        //  - Ideal for flat-surface navigation (parking lot, slopes)
+        //  - Heading stability prevents gyro drift accumulation
+        //  - 200Hz quaternions exceed typical lidar/camera update rates for fusion
+        
+        sensorInstance.enableReport(SH2_ARVR_STABILIZED_RV, 5000);  // 200Hz
         sensorInstance.enableReport(SH2_TEMPERATURE);
-        delay(500); // Allow initial calibration/stabilization
+        delay(500); // Allow initial calibration/stabilization (FMC runs here)
 
         // Configure covariance accumulator defaults
         accelAccumulator.setWindowSize(200);
@@ -74,11 +95,11 @@ public:
                 latestGyroscopeY = sensorValue.un.gyroscope.y;
                 latestGyroscopeZ = sensorValue.un.gyroscope.z;
                 break;
-            case SH2_GAME_ROTATION_VECTOR:
-                latestOrientationX = sensorValue.un.gameRotationVector.i;
-                latestOrientationY = sensorValue.un.gameRotationVector.j;
-                latestOrientationZ = sensorValue.un.gameRotationVector.k;
-                latestOrientationW = sensorValue.un.gameRotationVector.real;
+            case SH2_ARVR_STABILIZED_RV:
+                latestOrientationX = sensorValue.un.arvrStabilizedRV.i;
+                latestOrientationY = sensorValue.un.arvrStabilizedRV.j;
+                latestOrientationZ = sensorValue.un.arvrStabilizedRV.k;
+                latestOrientationW = sensorValue.un.arvrStabilizedRV.real;
                 break;
             case SH2_TEMPERATURE:
                 latestTemperature = sensorValue.un.temperature.value;

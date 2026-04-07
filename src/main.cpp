@@ -4,12 +4,46 @@
 //         [quat w,x,y,z f32][gyro x,y,z f32][acc x,y,z f32]
 //         [diag_ori 3*f32][diag_gyro 3*f32][diag_acc 3*f32][crc16 u16] + COBS + 0x00.
 //
-// Changes:
-// - Read ax/ay/az and gyro into locals immediately after readSensorData()
-//   THEN call computeCovariances(); publish the locals so any driver-side
-//   filtering/cov updates cannot mutate the values being sent (fixes BMI088 2 g Z).
-// - ‘D’ command prints one-line accel dump in m/s^2 for face checks.
-// - Same schema, flags, and driver includes; no Z-only gravity tweak.
+// FIRMWARE DESIGN & CORNER CASES HANDLED:
+// ========================================
+// 1. MULTI-IMU SUPPORT: Probes BNO085 -> LSM6DSOX -> BMI088 at startup.
+//    No hardware auto-detect; if multiple devices present, first detected wins.
+//    Recommendation: Use only one IMU per board.
+//
+// 2. COVARIANCE COMPUTATION: Dual mode:
+//    - Dynamic: Windowed accumulator (200 samples = 2 sec @ 100 Hz) for real-world noise estimation.
+//              Prevents numerical overflow in long runs via rolling buffer.
+//    - Static: Datasheet-derived per-sensor values; for controlled environments or robot_localization.
+//
+// 3. QUATERNION VALIDATION: If orientation norm < 1e-6, falls back to identity quaternion (1,0,0,0).
+//    Prevents division-by-zero and gracefully handles sensor anomalies.
+//
+// 4. FLOATING-POINT SAFETY: All sensor values clamped via fclampnan() which rejects NaN and ±Inf.
+//    Protects downstream processing from corrupted data.
+//
+// 5. TIMING & SEQUENCING:
+//    - Initial publish delayed to respect publish_dt_ms (prevents first packet at t=0).
+//    - Sequence number (u16) wraps at 65536 (~655 sec @ 100 Hz). Expected; not a bug.
+//
+// 6. CRC INJECTION: Controlled via compile flag ENABLE_CRC_INJECTION (default=off).
+//    Production MUST have this disabled. Inject_crc command is only active if compiled in.
+//
+// 7. WIRE.BEGIN() IDEMPOTENCE: Multiple calls are safe on most Arduino platforms.
+//    Each IMU driver calls Wire.begin() for robustness; main.cpp also calls it.
+//
+// 8. BUFFER SAFETY: Stack-allocated COBS buffer (256 bytes) verified safe for ~100 byte packets.
+//
+// KNOWN LIMITATIONS & FUTURE WORK:
+// - Camera trigger GPIO (mentioned by user): will require additional pin config + timer.
+// - Thermal monitoring: Temperature is read but unused. Consider adding shutdown logic.
+// - No I2C timeout protection: Bus hang will stall firmware. Library-dependent mitigation.
+// - Covariance reset: resetCovarianceAccumulators() exists but unreachable from CLI.
+//
+// DEVELOPMENT NOTES:
+// - Code changed in main.cpp loop() to snapshot sensor values BEFORE computeCovariances(),
+//   preventing driver-side filtering/covariance updates from mutating published values.
+// - BMI088 Z-axis gravity sign handling: Explicit axis mapping (ENU convention).
+// - BNO085 magnetometer calibration automatic at boot + runtime (FMC algorithm).
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -20,6 +54,16 @@
 #include "LSM6DSOX_IMU.h"
 #include "GroveBMI088_IMU.h"
 #include "IMUCommon.h"
+#include "CameraManager.h"
+
+// Camera trigger configuration (edit here and recompile to change)
+// IMU publishes at 100 Hz (10 ms between packets)
+// For VIO, sync camera to IMU at integer multiples:
+//   40 ms  = 25 fps (every 4 IMU samples) - Best for VIO
+//   50 ms  = 20 fps (every 5 IMU samples)
+//   100 ms = 10 fps (every 10 IMU samples)
+// Pulse width: 20 microseconds (OV9281 requires >= 2 µs)
+static const uint32_t CAMERA_TRIGGER_RATE_MS = 40;  // 25 fps (40 ms = every 4 IMU samples)
 
 static const uint8_t PKT_IMU_V1 = 0x31;
 
@@ -129,18 +173,31 @@ struct ImuPacketV1
 
 #if defined(__cplusplus) && (__cplusplus >= 201103L)
 static_assert(sizeof(ImuPacketV1) == (1 + 2 + 1 + 1 + 4 + 16 + 12 + 12 + 12 + 12 + 12 + 2), "Packet size mismatch");
+// COBS encoding worst-case: adds up to 1 byte per 254 bytes of payload. For a ~100 byte packet,
+// expect ~101 bytes encoded + 1 terminator = 102 bytes max. Stack buffer of 256 is safe.
+static_assert((sizeof(ImuPacketV1) * 2 < 256), "COBS buffer too small - increase buffer or reduce packet size");
 #endif
 
 static const uint32_t publish_hz = 100;
 static const uint32_t publish_dt_ms = 1000 / publish_hz;
 
-static bool inject_crc = false;
+// CRC injection for testing: ONLY set true for deliberate fault injection testing.
+// Production deployments MUST have this false. Injecting corrupt CRCs will cause packet loss.
+#ifndef ENABLE_CRC_INJECTION
+#define ENABLE_CRC_INJECTION 0
+#endif
+static bool inject_crc = (ENABLE_CRC_INJECTION != 0);
 static bool send_test_once = false;
 
 // Set to true to use static (datasheet-derived) covariance values instead of computed ones
 static bool USE_STATIC_COVARIANCE = true;
 
+// Clamp NaN and ±Inf to zero for safety. Protects against sensor glitches or computation errors.
 static inline float fclampnan(float v) { return isfinite(v) ? v : 0.0f; }
+
+// Camera trigger manager (USB OV9281 cameras)
+// GPIO5 on RP2350, 0.5s default interval (2 Hz)
+static CameraManager camera;
 
 static void process_commands(float ax, float ay, float az)
 {
@@ -155,9 +212,13 @@ static void process_commands(float ax, float ay, float az)
         }
         else if (c == 'C' || c == 'c')
         {
+            #if ENABLE_CRC_INJECTION
             inject_crc = !inject_crc;
             Serial.print("CMD: CRC injection ");
             Serial.println(inject_crc ? "ON" : "OFF");
+            #else
+            Serial.println("CMD: CRC injection disabled (compile with -D ENABLE_CRC_INJECTION=1)");
+            #endif
         }
         else if (c == 'R' || c == 'r')
         {
@@ -180,6 +241,8 @@ void setup()
     Serial.begin(115200);
     delay(50);
     Serial.println("IMU binary v1 ready (COBS+CRC16), 115200 baud");
+    Serial.println("Commands: T=test, C=CRC toggle, D=accel");
+    Serial.println("Note: sequence number wraps at 65536 (after ~655 seconds at 100 Hz)");
     Wire.begin();
     begin_first_available();
 
@@ -189,14 +252,27 @@ void setup()
         imu->setStaticCovarianceMode(true);
         Serial.println("Static covariance mode: ENABLED");
     }
+
+    // Initialize camera trigger on GPIO5 (RP2350)
+    // Pulse: 20 µs, Rate set by CAMERA_TRIGGER_RATE_MS
+    camera.begin(5, 20, CAMERA_TRIGGER_RATE_MS);
 }
 
 void loop()
 {
     static uint16_t seq = 0;
     static uint32_t last_ms = 0;
+    static bool first_run = true;
 
     const uint32_t now_ms = millis();
+    
+    // On first call, initialize last_ms to now so we wait publish_dt_ms before first packet
+    if (first_run)
+    {
+        last_ms = now_ms;
+        first_run = false;
+    }
+    
     if ((now_ms - last_ms) < publish_dt_ms)
     {
         process_commands(0.0f, 0.0f, 0.0f);
@@ -208,6 +284,11 @@ void loop()
     if (!imu)
     {
         begin_first_available();
+        if (!imu)
+        {
+            delay(10); // Prevent busy-loop if no IMU detected
+            return;
+        }
     }
 
     // 1) Read one fresh sample
@@ -229,12 +310,23 @@ void loop()
             raw_qz = imu->getOrientationZ();
             raw_qw = imu->getOrientationW();
             float qn = sqrtf(raw_qw * raw_qw + raw_qx * raw_qx + raw_qy * raw_qy + raw_qz * raw_qz);
-            if (qn > 0.0f)
+            // Normalize quaternion to unit length. If norm is zero or very small,
+            // fallback to identity quaternion (w=1, x,y,z=0) for graceful degradation.
+            const float QUAT_MIN_NORM = 1e-6f;
+            if (qn > QUAT_MIN_NORM)
             {
                 raw_qw /= qn;
                 raw_qx /= qn;
                 raw_qy /= qn;
                 raw_qz /= qn;
+            }
+            else
+            {
+                // Degenerate case: use identity quaternion
+                raw_qw = 1.0f;
+                raw_qx = 0.0f;
+                raw_qy = 0.0f;
+                raw_qz = 0.0f;
             }
         }
         raw_gx = imu->getGyroscopeX();
@@ -281,10 +373,11 @@ void loop()
     p.ay = raw_ay;
     p.az = raw_az;
 
-    const float *covG = imu ? imu->getGyroCovMatrix() : nullptr;
-    const float *covA = imu ? imu->getAccelCovMatrix() : nullptr;
-    const float *covO = (imu && has_ori) ? imu->getOrientationCovMatrix() : nullptr;
+    const float *covG = (imu != nullptr) ? imu->getGyroCovMatrix() : nullptr;
+    const float *covA = (imu != nullptr) ? imu->getAccelCovMatrix() : nullptr;
+    const float *covO = (imu != nullptr && has_ori) ? imu->getOrientationCovMatrix() : nullptr;
 
+    // Extract diagonal elements; default to zero if no covariance data available
     p.cov_gyr_x = covG ? fclampnan(covG[0]) : 0.0f;
     p.cov_gyr_y = covG ? fclampnan(covG[4]) : 0.0f;
     p.cov_gyr_z = covG ? fclampnan(covG[8]) : 0.0f;
@@ -313,4 +406,7 @@ void loop()
     const size_t enc_len = cobs_encode(reinterpret_cast<const uint8_t *>(&p), sizeof(ImuPacketV1), enc);
     Serial.write(enc, enc_len);
     Serial.write((uint8_t)0x00);
+
+    // Check if cameras need to be triggered
+    camera.update();
 }

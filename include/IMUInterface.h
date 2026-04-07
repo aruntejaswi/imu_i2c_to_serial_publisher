@@ -38,9 +38,18 @@ public:
 
     // Static covariance mode: if enabled, use fixed datasheet-based values instead of
     // computing covariances from sample statistics. Useful for robot_localization.
+    // NOTE: Static mode assumes ideal operating conditions. If your IMUs are subject to
+    // vibration, temperature drift, or other environmental factors, computed covariances
+    // may be more appropriate. Use with caution in production systems where sensor behavior
+    // may deviate from datasheet specs.
     // Default: false (use computed covariances)
     virtual void setStaticCovarianceMode(bool enabled) { (void)enabled; }
     virtual bool getStaticCovarianceMode() const { return false; }
+
+    // TODO: Consider adding thermal monitoring in the future.
+    // Sensors can degrade or fail if temperature exceeds specs. Applications should:
+    //   - Call getTemperature() periodically and log warnings if T > 60°C
+    //   - Implement thermal shutdown if T > 85°C (sensor-dependent)
 
     virtual ~IMUInterface() {}
 };

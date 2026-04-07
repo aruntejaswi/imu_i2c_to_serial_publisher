@@ -68,9 +68,11 @@ public:
 
     bool begin() override
     {
+        // Wire.begin() is idempotent on most Arduino platforms. It's already called in main.cpp,
+        // but called here for robustness in case this driver is used standalone.
         Wire.begin();
 
-        // Probe common Grove address pairs
+        // Probe common Grove address pairs. BMI088 has separate I2C addresses for accel and gyro.
         const uint8_t accel_addrs[] = {0x18, 0x19};
         const uint8_t gyro_addrs[] = {0x68, 0x69};
 
@@ -110,7 +112,7 @@ public:
             return false;
         }
 
-        // Configure ranges and ODR
+        // Configure ranges and ODR to match ~100 Hz publishing rate
         bmi088->setRange(Bmi088::ACCEL_RANGE_24G, Bmi088::GYRO_RANGE_500DPS);
         bmi088->setOdr(Bmi088::ODR_400HZ);
 

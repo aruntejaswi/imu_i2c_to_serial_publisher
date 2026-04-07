@@ -33,8 +33,9 @@ public:
     {
         Serial.println("LSM6DSOX: init -> calling begin_I2C()");
 
-        // Ensure Wire is started. On some boards users may need to initialize
-        // Wire with alternate pins; this default should work in most cases.
+        // Wire.begin() is idempotent on most Arduino platforms (calling multiple times is safe).
+        // It's already called in main.cpp, but we ensure it here for robustness in case this
+        // driver is used standalone. Note: some custom boards may require synchronized Wire setup.
         Wire.begin();
 
         bool ok = sensorInstance.begin_I2C(); // Init I2C

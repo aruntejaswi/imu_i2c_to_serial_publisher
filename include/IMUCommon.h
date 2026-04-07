@@ -9,6 +9,7 @@
 
 #include <Arduino.h>
 #include <string.h> // memset
+#include <new>      // std::nothrow for safe allocation
 
 struct CovarianceAccumulator
 {
@@ -45,8 +46,14 @@ struct CovarianceAccumulator
     // Minimum variance epsilon: clamp very small or negative variances to 0 or this epsilon
     float varianceEpsilon = 1e-9f;
 
+    // IMPORTANT: For long-running systems (days+), consider calling reset() periodically to prevent
+    // numerical precision loss in the sum accumulators. Set a timer in your application logic.
+    // With rolling window mode (recommended), precision is automatically bounded to the window size.
+
     // Configure a rolling window. Passing size <= 0 disables windowing and restores unlimited accumulation.
     // Calling this will reset any existing accumulated data.
+    // IMPORTANT: On embedded systems, allocation may fail if RAM is exhausted.
+    // This method will safely fall back to unlimited accumulation if allocation fails.
     void setWindowSize(int size)
     {
         // free existing buffers
@@ -56,10 +63,29 @@ struct CovarianceAccumulator
 
         if (size > 0)
         {
-            windowSize = size;
-            bufX = new float[windowSize];
-            bufY = new float[windowSize];
-            bufZ = new float[windowSize];
+            // Attempt to allocate buffer memory. If allocation fails on embedded systems
+            // with limited RAM, gracefully fall back to unlimited accumulation mode.
+            float *tempX = new (std::nothrow) float[size];
+            float *tempY = new (std::nothrow) float[size];
+            float *tempZ = new (std::nothrow) float[size];
+
+            // Check if ALL three allocations succeeded before committing
+            if (tempX && tempY && tempZ)
+            {
+                windowSize = size;
+                bufX = tempX;
+                bufY = tempY;
+                bufZ = tempZ;
+            }
+            else
+            {
+                // Allocation failed: fall back to unlimited accumulation
+                delete[] tempX;
+                delete[] tempY;
+                delete[] tempZ;
+                windowSize = 0;
+                bufX = bufY = bufZ = nullptr;
+            }
         }
         else
         {
@@ -93,11 +119,12 @@ struct CovarianceAccumulator
 
     // Add a single 3-axis sample (x,y,z)
     // If a rolling window is configured, the oldest sample is removed when the buffer is full.
+    // If buffer allocation failed, falls back to unlimited accumulation safely.
     void addSample(float x, float y, float z)
     {
-        if (windowSize <= 0)
+        if (windowSize <= 0 || bufX == nullptr)
         {
-            // unlimited accumulation (previous behavior)
+            // unlimited accumulation (no window, or allocation failed earlier)
             sumX += x;
             sumY += y;
             sumZ += z;
@@ -216,6 +243,10 @@ struct CovarianceAccumulator
 
     // Return number of samples currently accumulated (useful when windowing)
     int getSampleCount() const { return sampleCount; }
+
+    // Check if rolling window was successfully allocated (for diagnostics).
+    // Returns: true if window is active, false if unlimited accumulation mode or allocation failed.
+    bool isWindowValid() const { return (windowSize > 0 && bufX != nullptr && bufY != nullptr && bufZ != nullptr); }
 };
 
 #endif // IMU_COMMON_H

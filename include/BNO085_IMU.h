@@ -18,7 +18,8 @@ public:
                    latestGyroscopeX(0.0f), latestGyroscopeY(0.0f), latestGyroscopeZ(0.0f),
                    latestTemperature(0.0f), latestTimestampMilliseconds(0),
                    latestOrientationX(0.0f), latestOrientationY(0.0f), latestOrientationZ(0.0f), latestOrientationW(1.0f),
-                   sampleCount(0), staticCovarianceMode(false)
+                   sampleCount(0), staticCovarianceMode(false),
+                   lastGyroEventMs(0), gyroRecoveryCount(0)
     {
         accelAccumulator.reset();
         gyroAccumulator.reset();
@@ -38,9 +39,11 @@ public:
         { // Default address 0x4A; change to 0x4B if jumpered
             return false;
         }
-        // Enable required reports
-        sensorInstance.enableReport(SH2_LINEAR_ACCELERATION);
-        sensorInstance.enableReport(SH2_GYROSCOPE_CALIBRATED);
+        // Enable required reports with explicit rates (microseconds between reports).
+        // Without explicit rates, the BNO085 may silently drop lower-priority reports
+        // when its internal report scheduler is overloaded by high-rate fusion outputs.
+        sensorInstance.enableReport(SH2_LINEAR_ACCELERATION, 10000);   // 100Hz
+        sensorInstance.enableReport(SH2_GYROSCOPE_CALIBRATED, 10000);  // 100Hz
         
         // SH2_ARVR_STABILIZED_RV (vs SH2_GAME_ROTATION_VECTOR):
         // =========================================================
@@ -94,6 +97,7 @@ public:
                 latestGyroscopeX = sensorValue.un.gyroscope.x;
                 latestGyroscopeY = sensorValue.un.gyroscope.y;
                 latestGyroscopeZ = sensorValue.un.gyroscope.z;
+                lastGyroEventMs = millis();
                 break;
             case SH2_ARVR_STABILIZED_RV:
                 latestOrientationX = sensorValue.un.arvrStabilizedRV.i;
@@ -110,6 +114,19 @@ public:
         }
 
         latestTimestampMilliseconds = millis();
+
+        // Gyro report watchdog: if no SH2_GYROSCOPE_CALIBRATED events for 2 seconds,
+        // the BNO085 likely dropped the report after an internal reset or resource
+        // contention. Re-enable all reports to recover.
+        if (lastGyroEventMs > 0 && (latestTimestampMilliseconds - lastGyroEventMs) > 2000)
+        {
+            sensorInstance.enableReport(SH2_LINEAR_ACCELERATION, 10000);
+            sensorInstance.enableReport(SH2_GYROSCOPE_CALIBRATED, 10000);
+            sensorInstance.enableReport(SH2_ARVR_STABILIZED_RV, 5000);
+            sensorInstance.enableReport(SH2_TEMPERATURE);
+            lastGyroEventMs = latestTimestampMilliseconds; // prevent re-triggering every cycle
+            gyroRecoveryCount++;
+        }
 
         // Accumulate sensor and orientation samples
         accelAccumulator.addSample(latestAccelerometerX, latestAccelerometerY, latestAccelerometerZ);
@@ -222,6 +239,10 @@ private:
 
     // Static covariance mode flag
     bool staticCovarianceMode;
+
+    // Gyro report watchdog state
+    unsigned long lastGyroEventMs;  // timestamp of last SH2_GYROSCOPE_CALIBRATED event
+    int gyroRecoveryCount;          // number of times reports were re-enabled
 };
 
 #endif // BNO085_IMU_H

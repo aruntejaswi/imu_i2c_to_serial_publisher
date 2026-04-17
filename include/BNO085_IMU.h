@@ -39,6 +39,11 @@ public:
         { // Default address 0x4A; change to 0x4B if jumpered
             return false;
         }
+        // Allow the BNO085 sensor hub to fully initialize after I2C handshake.
+        // Without this, enableReport() calls may silently fail if the sensor hub
+        // firmware hasn't finished booting (especially after a DTR-triggered reset).
+        delay(100);
+
         // Enable required reports with explicit rates (microseconds between reports).
         // Without explicit rates, the BNO085 may silently drop lower-priority reports
         // when its internal report scheduler is overloaded by high-rate fusion outputs.
@@ -68,6 +73,11 @@ public:
         sensorInstance.enableReport(SH2_ARVR_STABILIZED_RV, 5000);  // 200Hz
         sensorInstance.enableReport(SH2_TEMPERATURE);
         delay(500); // Allow initial calibration/stabilization (FMC runs here)
+
+        // Seed the gyro watchdog so it starts counting from now, not from
+        // the first gyro event. This way, if the gyro report was never
+        // successfully enabled, the watchdog will fire after 2s and retry.
+        lastGyroEventMs = millis();
 
         // Configure covariance accumulator defaults
         accelAccumulator.setWindowSize(200);
@@ -117,8 +127,10 @@ public:
 
         // Gyro report watchdog: if no SH2_GYROSCOPE_CALIBRATED events for 2 seconds,
         // the BNO085 likely dropped the report after an internal reset or resource
-        // contention. Re-enable all reports to recover.
-        if (lastGyroEventMs > 0 && (latestTimestampMilliseconds - lastGyroEventMs) > 2000)
+        // contention. Re-enable all reports to recover. lastGyroEventMs is seeded
+        // in begin(), so this also catches the case where the report was never
+        // successfully enabled at startup.
+        if ((latestTimestampMilliseconds - lastGyroEventMs) > 2000)
         {
             sensorInstance.enableReport(SH2_LINEAR_ACCELERATION, 10000);
             sensorInstance.enableReport(SH2_GYROSCOPE_CALIBRATED, 10000);

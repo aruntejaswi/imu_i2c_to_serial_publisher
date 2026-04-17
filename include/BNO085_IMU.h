@@ -18,8 +18,7 @@ public:
                    latestGyroscopeX(0.0f), latestGyroscopeY(0.0f), latestGyroscopeZ(0.0f),
                    latestTemperature(0.0f), latestTimestampMilliseconds(0),
                    latestOrientationX(0.0f), latestOrientationY(0.0f), latestOrientationZ(0.0f), latestOrientationW(1.0f),
-                   sampleCount(0), staticCovarianceMode(false),
-                   lastGyroEventMs(0), gyroRecoveryCount(0)
+                   sampleCount(0), staticCovarianceMode(false)
     {
         accelAccumulator.reset();
         gyroAccumulator.reset();
@@ -40,44 +39,29 @@ public:
             return false;
         }
         // Allow the BNO085 sensor hub to fully initialize after I2C handshake.
-        // Without this, enableReport() calls may silently fail if the sensor hub
-        // firmware hasn't finished booting (especially after a DTR-triggered reset).
         delay(100);
 
-        // Enable required reports with explicit rates (microseconds between reports).
-        // Without explicit rates, the BNO085 may silently drop lower-priority reports
-        // when its internal report scheduler is overloaded by high-rate fusion outputs.
+        // SH2_GYRO_INTEGRATED_RV: delivers rotation vector AND angular velocity
+        // in a single report. This replaces the previous approach of requesting
+        // SH2_ARVR_STABILIZED_RV + SH2_GYROSCOPE_CALIBRATED as separate reports,
+        // which failed because the BNO085 silently drops the separate gyro report
+        // when a high-rate rotation vector is also active (internal resource
+        // contention in the sensor hub firmware).
+        //
+        // SH2_GYRO_INTEGRATED_RV provides:
+        //  - Quaternion (i, j, k, real) from gyro-integrated rotation vector
+        //  - Angular velocity (angVelX/Y/Z) in rad/s — the gyro data we need
+        //  - Up to 1000Hz update rate (we use 100Hz to match our publish rate)
+        //  - Game rotation vector semantics (gyro+accel, no magnetometer)
+        //
+        // Note: this is a game rotation vector (no mag), so heading will drift
+        // over time. For absolute heading, the EKF or SLAM layer must provide
+        // correction. This is acceptable for indoor SLAM where magnetic
+        // interference makes magnetometer-based heading unreliable anyway.
+        sensorInstance.enableReport(SH2_GYRO_INTEGRATED_RV, 10000);    // 100Hz
         sensorInstance.enableReport(SH2_LINEAR_ACCELERATION, 10000);   // 100Hz
-        sensorInstance.enableReport(SH2_GYROSCOPE_CALIBRATED, 10000);  // 100Hz
-        
-        // SH2_ARVR_STABILIZED_RV (vs SH2_GAME_ROTATION_VECTOR):
-        // =========================================================
-        // ARVR provides superior performance for robotics/odometry applications:
-        //  - 9-DOF fusion (Gyro + Accel + Magnetometer) vs Gyro+Accel only
-        //  - Real-time stabilized update rate (~200Hz vs ~33-50Hz for GAME mode)
-        //  - Magnetometer provides absolute heading reference for drift correction
-        //  - Built-in Fast Magnetic Calibration (FMC) - auto-calibrates at boot & during operation
-        //
-        // Magnetometer Calibration Notes:
-        //  - BNO085 performs automatic calibration during startup (500ms delay below)
-        //  - Continuous online calibration during normal operation
-        //  - Status byte available in sensorValue.status indicates calibration quality (0-3, where 3=fully calibrated)
-        //  - For stable mounting (under lidar): calibration converges quickly, then remains stable
-        //  - Magnetic field distortions (metal nearby) are handled by FMC algorithm
-        //
-        // Application Suitability (Educational Robot Odometry):
-        //  - Ideal for flat-surface navigation (parking lot, slopes)
-        //  - Heading stability prevents gyro drift accumulation
-        //  - 200Hz quaternions exceed typical lidar/camera update rates for fusion
-        
-        sensorInstance.enableReport(SH2_ARVR_STABILIZED_RV, 5000);  // 200Hz
         sensorInstance.enableReport(SH2_TEMPERATURE);
-        delay(500); // Allow initial calibration/stabilization (FMC runs here)
-
-        // Seed the gyro watchdog so it starts counting from now, not from
-        // the first gyro event. This way, if the gyro report was never
-        // successfully enabled, the watchdog will fire after 2s and retry.
-        lastGyroEventMs = millis();
+        delay(500); // Allow initial calibration/stabilization
 
         // Configure covariance accumulator defaults
         accelAccumulator.setWindowSize(200);
@@ -103,17 +87,15 @@ public:
                 latestAccelerometerY = sensorValue.un.linearAcceleration.y;
                 latestAccelerometerZ = sensorValue.un.linearAcceleration.z;
                 break;
-            case SH2_GYROSCOPE_CALIBRATED:
-                latestGyroscopeX = sensorValue.un.gyroscope.x;
-                latestGyroscopeY = sensorValue.un.gyroscope.y;
-                latestGyroscopeZ = sensorValue.un.gyroscope.z;
-                lastGyroEventMs = millis();
-                break;
-            case SH2_ARVR_STABILIZED_RV:
-                latestOrientationX = sensorValue.un.arvrStabilizedRV.i;
-                latestOrientationY = sensorValue.un.arvrStabilizedRV.j;
-                latestOrientationZ = sensorValue.un.arvrStabilizedRV.k;
-                latestOrientationW = sensorValue.un.arvrStabilizedRV.real;
+            case SH2_GYRO_INTEGRATED_RV:
+                // Single report delivers both orientation and angular velocity
+                latestOrientationX = sensorValue.un.gyroIntegratedRV.i;
+                latestOrientationY = sensorValue.un.gyroIntegratedRV.j;
+                latestOrientationZ = sensorValue.un.gyroIntegratedRV.k;
+                latestOrientationW = sensorValue.un.gyroIntegratedRV.real;
+                latestGyroscopeX = sensorValue.un.gyroIntegratedRV.angVelX;
+                latestGyroscopeY = sensorValue.un.gyroIntegratedRV.angVelY;
+                latestGyroscopeZ = sensorValue.un.gyroIntegratedRV.angVelZ;
                 break;
             case SH2_TEMPERATURE:
                 latestTemperature = sensorValue.un.temperature.value;
@@ -124,21 +106,6 @@ public:
         }
 
         latestTimestampMilliseconds = millis();
-
-        // Gyro report watchdog: if no SH2_GYROSCOPE_CALIBRATED events for 2 seconds,
-        // the BNO085 likely dropped the report after an internal reset or resource
-        // contention. Re-enable all reports to recover. lastGyroEventMs is seeded
-        // in begin(), so this also catches the case where the report was never
-        // successfully enabled at startup.
-        if ((latestTimestampMilliseconds - lastGyroEventMs) > 2000)
-        {
-            sensorInstance.enableReport(SH2_LINEAR_ACCELERATION, 10000);
-            sensorInstance.enableReport(SH2_GYROSCOPE_CALIBRATED, 10000);
-            sensorInstance.enableReport(SH2_ARVR_STABILIZED_RV, 5000);
-            sensorInstance.enableReport(SH2_TEMPERATURE);
-            lastGyroEventMs = latestTimestampMilliseconds; // prevent re-triggering every cycle
-            gyroRecoveryCount++;
-        }
 
         // Accumulate sensor and orientation samples
         accelAccumulator.addSample(latestAccelerometerX, latestAccelerometerY, latestAccelerometerZ);
@@ -252,9 +219,6 @@ private:
     // Static covariance mode flag
     bool staticCovarianceMode;
 
-    // Gyro report watchdog state
-    unsigned long lastGyroEventMs;  // timestamp of last SH2_GYROSCOPE_CALIBRATED event
-    int gyroRecoveryCount;          // number of times reports were re-enabled
 };
 
 #endif // BNO085_IMU_H

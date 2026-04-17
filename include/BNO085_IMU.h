@@ -41,24 +41,23 @@ public:
         // Allow the BNO085 sensor hub to fully initialize after I2C handshake.
         delay(100);
 
-        // SH2_GYRO_INTEGRATED_RV: delivers rotation vector AND angular velocity
-        // in a single report. This replaces the previous approach of requesting
-        // SH2_ARVR_STABILIZED_RV + SH2_GYROSCOPE_CALIBRATED as separate reports,
-        // which failed because the BNO085 silently drops the separate gyro report
-        // when a high-rate rotation vector is also active (internal resource
-        // contention in the sensor hub firmware).
+        // Raw gyro + accel only — no rotation vector.
         //
-        // SH2_GYRO_INTEGRATED_RV provides:
-        //  - Quaternion (i, j, k, real) from gyro-integrated rotation vector
-        //  - Angular velocity (angVelX/Y/Z) in rad/s — the gyro data we need
-        //  - Up to 1000Hz update rate (we use 100Hz to match our publish rate)
-        //  - Game rotation vector semantics (gyro+accel, no magnetometer)
+        // Prior attempts to enable a rotation vector (SH2_ARVR_STABILIZED_RV or
+        // SH2_GYRO_INTEGRATED_RV) caused the gyro signal to be either silently
+        // dropped or zero-thresholded by the BNO085 sensor hub:
+        //   - SH2_ARVR_STABILIZED_RV + SH2_GYROSCOPE_CALIBRATED: the sensor hub
+        //     silently refused to schedule the calibrated gyro report alongside
+        //     the high-rate fusion output.
+        //   - SH2_GYRO_INTEGRATED_RV: delivers angular velocity but applies an
+        //     internal motion threshold, reporting zeros when stationary.
         //
-        // Note: this is a game rotation vector (no mag), so heading will drift
-        // over time. For absolute heading, the EKF or SLAM layer must provide
-        // correction. This is acceptable for indoor SLAM where magnetic
-        // interference makes magnetometer-based heading unreliable anyway.
-        sensorInstance.enableReport(SH2_GYRO_INTEGRATED_RV, 10000);    // 100Hz
+        // The downstream EKF (ekf.yaml) only consumes angular velocity from the
+        // IMU — not orientation, not linear acceleration for attitude. Dropping
+        // the rotation vector eliminates the contention and gives us clean gyro
+        // data. Orientation can be re-added later via a separate board or by
+        // running a Madgwick filter on the raw gyro+accel in ROS.
+        sensorInstance.enableReport(SH2_GYROSCOPE_CALIBRATED, 10000);  // 100Hz
         sensorInstance.enableReport(SH2_LINEAR_ACCELERATION, 10000);   // 100Hz
         sensorInstance.enableReport(SH2_TEMPERATURE);
         delay(500); // Allow initial calibration/stabilization
@@ -87,15 +86,10 @@ public:
                 latestAccelerometerY = sensorValue.un.linearAcceleration.y;
                 latestAccelerometerZ = sensorValue.un.linearAcceleration.z;
                 break;
-            case SH2_GYRO_INTEGRATED_RV:
-                // Single report delivers both orientation and angular velocity
-                latestOrientationX = sensorValue.un.gyroIntegratedRV.i;
-                latestOrientationY = sensorValue.un.gyroIntegratedRV.j;
-                latestOrientationZ = sensorValue.un.gyroIntegratedRV.k;
-                latestOrientationW = sensorValue.un.gyroIntegratedRV.real;
-                latestGyroscopeX = sensorValue.un.gyroIntegratedRV.angVelX;
-                latestGyroscopeY = sensorValue.un.gyroIntegratedRV.angVelY;
-                latestGyroscopeZ = sensorValue.un.gyroIntegratedRV.angVelZ;
+            case SH2_GYROSCOPE_CALIBRATED:
+                latestGyroscopeX = sensorValue.un.gyroscope.x;
+                latestGyroscopeY = sensorValue.un.gyroscope.y;
+                latestGyroscopeZ = sensorValue.un.gyroscope.z;
                 break;
             case SH2_TEMPERATURE:
                 latestTemperature = sensorValue.un.temperature.value;
@@ -150,8 +144,10 @@ public:
     // New getters for full matrices (used in JSON formatter)
     const float *getAccelCovMatrix() const override { return accelCovMatrix; }
     const float *getGyroCovMatrix() const override { return gyroCovMatrix; }
-    // Orientation is provided by this sensor (game rotation vector). Indicate support.
-    bool hasOrientation() const override { return true; }
+    // Orientation disabled: the BNO085's rotation vector reports interfere with
+    // gyro delivery. Downstream code should compute orientation from gyro+accel
+    // (e.g., via Madgwick filter in ROS) if needed.
+    bool hasOrientation() const override { return false; }
     // Provide a 3x3 orientation covariance matrix computed over the quaternion
     // vector part (i,j,k). This is a pragmatic choice: many drivers do not provide
     // a full orientation covariance; using the vector part gives some notion of
